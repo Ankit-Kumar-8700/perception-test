@@ -1,0 +1,413 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Form Perception</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #101826;
+  --card: #192434;
+  --line: #44546d;
+  --text: #eef2f7;
+  --muted: #b9c4d4;
+  --focus: #8fc0ff;
+  --correct: #6fdca4;
+  --incorrect: #ff9b93;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+}
+main { max-width: 760px; margin: auto; padding: 16px; }
+header, .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+header { justify-content: space-between; }
+h1 { font-size: 1.6rem; }
+h2 { font-size: 1.25rem; }
+h3, p { margin: 0 0 12px; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: clamp(12px, 3vw, 20px);
+  margin: 12px 0;
+}
+.settings { display: flex; flex-wrap: wrap; gap: 16px; margin: 16px 0; }
+.settings label { display: grid; gap: 4px; }
+button, select, input {
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+button { cursor: pointer; font-weight: 600; touch-action: manipulation; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.muted { color: var(--muted); }
+.progress { justify-content: space-between; font-variant-numeric: tabular-nums; }
+.grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.figure {
+  display: grid;
+  justify-items: center;
+  min-width: 0;
+  background: var(--bg);
+  border: 2px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 2px;
+}
+.figure svg { display: block; width: 100%; }
+.exposure svg { animation: conceal var(--exposure) steps(1, end) forwards; }
+@keyframes conceal { to { visibility: hidden; } }
+.correct { border-color: var(--correct); color: var(--correct); }
+.incorrect { border-color: var(--incorrect); color: var(--incorrect); }
+.answer { margin: 12px 0; }
+.scoreboard { display: flex; flex-wrap: wrap; gap: 12px 24px; margin: 16px 0; }
+.scoreboard div { display: grid; }
+.scoreboard dt { color: var(--muted); }
+.scoreboard dd { margin: 0; font-size: 1.25rem; font-weight: 700; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title">Form Perception</h1>
+    <button id="language" type="button" lang="hi">हिंदी</button>
+  </header>
+  <div id="app"></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const app = $('app');
+const durations = [0.5, 0.75, 1, 2, 3, 5, 10];
+const defaultCount = 30;
+const testLimit = 180_000;
+const storageKey = 'psy-form-deck-v1';
+let hindi = false;
+let settings = { seconds: 2, count: defaultCount };
+let session = null;
+let countdownTimer;
+let clockTimer;
+const tr = (english, translation) => hindi ? translation : english;
+const modeLabel = practice => practice ? tr('Practice', 'अभ्यास') : tr('Test', 'टेस्ट');
+
+function seededRandom(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let value = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    value ^= value + Math.imul(value ^ value >>> 7, 61 | value);
+    return ((value ^ value >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function shuffle(items) {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
+function makeBank() {
+  const random = seededRandom(13);
+  const integer = limit => Math.floor(random() * limit);
+  const cases = [];
+  const seen = new Set();
+  while (cases.length < 100) {
+    const sides = 5 + integer(3);
+    const base = Array.from({ length: sides }, (_, index) => ({
+      angle: (index + random() * 0.5) * 2 * Math.PI / sides,
+      radius: 22 + integer(22)
+    }));
+    const odd = base.map(point => ({ ...point }));
+    const corner = odd[integer(sides)];
+    const change = 10 + integer(11);
+    corner.radius += corner.radius + change > 48 ? -change : change;
+    const right = integer(5);
+    const points = shape => shape.map(({ angle, radius }) =>
+      (50 + radius * Math.cos(angle)).toFixed(1) + ',' +
+      (50 + radius * Math.sin(angle)).toFixed(1)
+    ).join(' ');
+    const caseData = { base: points(base), odd: points(odd), right };
+    if (seen.has(caseData.base)) continue;
+    seen.add(caseData.base);
+    cases.push(caseData);
+  }
+  return cases;
+}
+
+const bank = makeBank();
+const caseIds = bank.map((_, index) => index);
+let deck = { used: [], previous: [] };
+try {
+  const saved = JSON.parse(localStorage.getItem(storageKey));
+  if (saved && Array.isArray(saved.used) && Array.isArray(saved.previous)) {
+    deck = saved;
+  }
+} catch {
+  // Keep the deck in memory if this browser blocks storage for local files.
+}
+
+function drawQuestions(count) {
+  const used = new Set(deck.used);
+  const previous = new Set(deck.previous);
+  const fresh = shuffle(caseIds.filter(id => !used.has(id)));
+  const selected = fresh.slice(0, count);
+  if (selected.length < count) {
+    const older = shuffle(caseIds.filter(id => used.has(id) && !previous.has(id)));
+    const recent = shuffle(caseIds.filter(id => used.has(id) && previous.has(id)));
+    selected.push(...older.concat(recent).slice(0, count - selected.length));
+    used.clear();
+  }
+  shuffle(selected);
+  if (count > 1 && deck.previous.length === count &&
+      selected.every((id, index) => id === deck.previous[index])) {
+    [selected[0], selected[1]] = [selected[1], selected[0]];
+  }
+  selected.forEach(id => used.add(id));
+  deck = { used: [...used], previous: selected };
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(deck));
+  } catch {
+    // Continue with the in-memory deck.
+  }
+  return selected.map(id => bank[id]);
+}
+
+function stopTimers() {
+  clearTimeout(countdownTimer);
+  clearInterval(clockTimer);
+}
+
+function setup(focus = false) {
+  stopTimers();
+  session = null;
+  $('language').hidden = false;
+  app.innerHTML = `
+    <section class="card">
+      <p>${tr('Four figures are identical. Pick the different one by clicking its figure or pressing 1–5. You can still answer after the figures vanish.', 'चार आकृतियाँ एक जैसी हैं। अलग आकृति पर क्लिक करें या 1–5 दबाएँ। आकृतियाँ छिपने के बाद भी आप उत्तर दे सकते हैं।')}</p>
+      <form id="setup">
+        <div class="settings">
+          <label>${tr('Figures vanish after', 'आकृतियाँ छिपने का समय')}
+            <select id="duration">
+              ${durations.map(seconds => `<option value="${seconds}"${seconds === settings.seconds ? ' selected' : ''}>${seconds} s</option>`).join('')}
+            </select>
+          </label>
+          <label>${tr('Number of questions', 'प्रश्नों की संख्या')}
+            <input id="count" type="number" min="1" max="${bank.length}" step="1" required value="${settings.count}">
+          </label>
+        </div>
+        <p class="muted">${tr('Practice shows the correct answer after each choice. Test gives you three minutes and advances as soon as you answer.', 'अभ्यास में हर उत्तर के बाद सही आकृति दिखती है। टेस्ट के लिए तीन मिनट मिलते हैं और उत्तर देते ही अगला प्रश्न आता है।')}</p>
+        <div class="row">
+          <button type="submit" value="practice">${tr('Start practice', 'अभ्यास शुरू करें')}</button>
+          <button type="submit" value="test">${tr('Start test', 'टेस्ट शुरू करें')}</button>
+        </div>
+      </form>
+    </section>`;
+  $('setup').onsubmit = event => {
+    event.preventDefault();
+    settings = { seconds: Number($('duration').value), count: $('count').valueAsNumber };
+    start(event.submitter?.value !== 'test');
+  };
+  if (focus) $('duration').focus();
+}
+
+function start(practice) {
+  $('language').hidden = true;
+  session = {
+    practice,
+    questions: drawQuestions(settings.count),
+    answers: [],
+    phase: 'countdown',
+    deadline: null
+  };
+  app.innerHTML = `
+    <div class="row progress">
+      <p id="countdown" tabindex="-1" aria-live="polite"></p>
+      <button id="quit" type="button">${tr('Quit', 'छोड़ें')}</button>
+    </div>`;
+  bindQuit();
+  let remaining = 3;
+  const tick = () => {
+    if (remaining === 0) {
+      if (!practice) {
+        session.deadline = performance.now() + testLimit;
+        clockTimer = setInterval(updateClock, 200);
+      }
+      showQuestion();
+      return;
+    }
+    $('countdown').textContent = tr(`Starting in ${remaining}…`, `${remaining} सेकंड में शुरू…`);
+    remaining--;
+    countdownTimer = setTimeout(tick, 1000);
+  };
+  tick();
+  $('countdown').focus();
+}
+
+function bindQuit() {
+  const button = $('quit');
+  button.onclick = () => {
+    if (button.dataset.confirm) {
+      setup(true);
+      return;
+    }
+    button.dataset.confirm = 'true';
+    button.textContent = tr('Press again to quit', 'छोड़ने के लिए फिर दबाएँ');
+  };
+}
+
+function figureGrid(question, marked = null, review = false) {
+  const figures = Array.from({ length: 5 }, (_, index) => {
+    const points = index === question.right ? question.odd : question.base;
+    const svg = `<svg viewBox="0 0 100 100" aria-hidden="true" focusable="false">
+      <polygon fill="#7fb0e0" stroke="#eef2f7" stroke-width="2.5" stroke-linejoin="round" points="${points}"/>
+    </svg>`;
+    if (!review) {
+      return `<button type="button" class="figure" data-choice="${index}" aria-label="${tr('Figure', 'आकृति')} ${index + 1}">${svg}<span>${index + 1}</span></button>`;
+    }
+    const style = index === question.right ? ' correct' : index === marked ? ' incorrect' : '';
+    const mark = index === question.right ? ' ✓' : index === marked ? ' ✗' : '';
+    return `<div class="figure${style}">${svg}<span>${index + 1}${mark}</span></div>`;
+  });
+  return `<div class="grid${review ? '' : ' exposure'}" style="--exposure: ${settings.seconds}s">${figures.join('')}</div>`;
+}
+
+function showQuestion() {
+  const index = session.answers.length;
+  if (index === session.questions.length || timeExpired()) {
+    showResults();
+    return;
+  }
+  session.phase = 'question';
+  app.innerHTML = `
+    <div class="row progress">
+      <span>${modeLabel(session.practice)} · ${index + 1}/${session.questions.length}</span>
+      <span id="clock"></span>
+      <button id="quit" type="button">${tr('Quit', 'छोड़ें')}</button>
+    </div>
+    <section class="card">
+      <h2 id="prompt" tabindex="-1">${tr('Which figure is different?', 'कौन-सी आकृति अलग है?')}</h2>
+      <div id="figures">${figureGrid(session.questions[index])}</div>
+      <div id="feedback"></div>
+    </section>`;
+  bindQuit();
+  app.querySelectorAll('[data-choice]').forEach(button => {
+    button.onclick = () => choose(Number(button.dataset.choice));
+  });
+  updateClock();
+  $('prompt')?.focus();
+}
+
+function timeExpired() {
+  return session.deadline !== null && performance.now() >= session.deadline;
+}
+
+function updateClock() {
+  if (session.deadline === null) return;
+  if (timeExpired()) {
+    showResults();
+    return;
+  }
+  const seconds = Math.ceil((session.deadline - performance.now()) / 1000);
+  $('clock').textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function choose(marked) {
+  if (session?.phase !== 'question') return;
+  if (timeExpired()) {
+    showResults();
+    return;
+  }
+  const question = session.questions[session.answers.length];
+  session.answers.push(marked);
+  if (!session.practice) {
+    showQuestion();
+    return;
+  }
+  session.phase = 'feedback';
+  $('figures').innerHTML = figureGrid(question, marked, true);
+  const correct = marked === question.right;
+  const last = session.answers.length === session.questions.length;
+  $('feedback').innerHTML = `
+    <p class="answer" role="status">
+      <strong>${correct ? tr('Correct.', 'सही।') : tr('Incorrect.', 'गलत।')}</strong>
+      ${answerText(question.right, marked)}
+    </p>
+    <button id="next" type="button">${last ? tr('View score', 'स्कोर देखें') : tr('Next question', 'अगला प्रश्न')}</button>`;
+  $('next').onclick = showQuestion;
+  $('next').focus();
+}
+
+function answerText(right, marked) {
+  return tr(
+    `Correct answer: Figure ${right + 1}. You marked: Figure ${marked + 1}.`,
+    `सही उत्तर: आकृति ${right + 1}। आपने आकृति ${marked + 1} चुनी।`
+  );
+}
+
+function showResults() {
+  stopTimers();
+  session.phase = 'results';
+  const { questions, answers, practice } = session;
+  const missed = answers.flatMap((marked, index) =>
+    marked === questions[index].right ? [] : [{ index, marked, question: questions[index] }]
+  );
+  const correct = answers.length - missed.length;
+  const unanswered = questions.length - answers.length;
+  const accuracy = answers.length ? Math.round(correct / answers.length * 100) + '%' : '—';
+  app.innerHTML = `
+    <section class="card">
+      <h2 id="score" tabindex="-1">${modeLabel(practice)} · ${tr('Score', 'स्कोर')} ${correct}/${questions.length}</h2>
+      <dl class="scoreboard">
+        <div><dt>${tr('Correct', 'सही')}</dt><dd>${correct}</dd></div>
+        <div><dt>${tr('Incorrect', 'गलत')}</dt><dd>${missed.length}</dd></div>
+        <div><dt>${tr('Unanswered', 'अनुत्तरित')}</dt><dd>${unanswered}</dd></div>
+        <div><dt>${tr('Accuracy on answered questions', 'दिए गए उत्तरों की सटीकता')}</dt><dd>${accuracy}</dd></div>
+      </dl>
+      <div class="row">
+        <button id="again" type="button">${tr('Try again', 'फिर से करें')}</button>
+        <button id="change" type="button">${tr('Change settings', 'सेटिंग बदलें')}</button>
+      </div>
+    </section>
+    <section aria-labelledby="review">
+      <h2 id="review">${tr('Review incorrect answers', 'गलत उत्तरों की समीक्षा')}</h2>
+      ${missed.length ? missed.map(({ index, marked, question }) => `
+        <article class="card">
+          <h3>${tr('Question', 'प्रश्न')} ${index + 1}</h3>
+          <p>${answerText(question.right, marked)}</p>
+          ${figureGrid(question, marked, true)}
+        </article>`).join('') : `<p>${tr('No incorrect answers to review.', 'समीक्षा के लिए कोई गलत उत्तर नहीं है।')}</p>`}
+    </section>`;
+  $('again').onclick = () => start(practice);
+  $('change').onclick = () => setup(true);
+  $('score').focus();
+}
+
+document.addEventListener('keydown', event => {
+  if (session?.phase !== 'question' || event.repeat || event.altKey ||
+      event.ctrlKey || event.metaKey || !/^[1-5]$/.test(event.key)) return;
+  event.preventDefault();
+  choose(Number(event.key) - 1);
+});
+
+$('language').onclick = () => {
+  settings.seconds = Number($('duration').value);
+  if ($('count').validity.valid) settings.count = $('count').valueAsNumber;
+  hindi = !hindi;
+  document.documentElement.lang = tr('en', 'hi');
+  document.title = $('title').textContent = tr('Form Perception', 'आकृति पहचान');
+  $('language').lang = tr('hi', 'en');
+  $('language').textContent = tr('हिंदी', 'English');
+  setup();
+};
+setup();
+</script>
+</body>
+</html>
